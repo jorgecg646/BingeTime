@@ -31,6 +31,10 @@ export class ShowStateService {
   /** User-visible notice when the cloud copy cannot be read or updated. */
   syncError = signal<string | null>(null);
 
+  /** Tracks only the authenticated user's ID so token refreshes for the same user do not re-trigger cloud loads. */
+  private activeUserId = computed(() => this.auth.user()?.id ?? null);
+  private lastLoadedUserId: string | null = null;
+
   /** The show currently displayed in the details modal, or null if closed. */
   activeShowForDetails = signal<TVShow | null>(null);
   /** The show currently selected in the season-picker modal, or null if closed. */
@@ -58,16 +62,20 @@ export class ShowStateService {
     // JWT refresh is complete — ensuring we never call Neon with a stale token.
     effect(() => {
       const isRestoring = this.auth.isRestoringSession();
-      const user = this.auth.user();
+      const userId = this.activeUserId();
 
       if (isRestoring) {
         // Session is being restored; wait for the token refresh to finish.
         return;
       }
 
-      if (user) {
-        this.loadUserDataFromNeon(user.id);
+      if (userId) {
+        if (this.lastLoadedUserId !== userId) {
+          this.lastLoadedUserId = userId;
+          this.loadUserDataFromNeon(userId);
+        }
       } else {
+        this.lastLoadedUserId = null;
         this.watchedShows.set(this.loadFromStorage());
         this.pendingShows.set(this.loadPendingFromStorage());
         this.autoMigrateLegacyShows();

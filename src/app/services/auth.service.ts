@@ -10,6 +10,7 @@ export class AuthService {
   private refreshTimer: any = null;
   private readonly backupKey = 'binge_auth_user_backup';
   private isRefreshing = false;
+  private lastRefreshAt = 0;
 
   /** Reactive signal holding the currently authenticated user, or null. */
   user = signal<User | null>(null);
@@ -117,6 +118,7 @@ export class AuthService {
       await user.jwt(true);
       const refreshed = this.auth.currentUser();
       if (refreshed) {
+        this.lastRefreshAt = Date.now();
         this.user.set(refreshed);
         this.saveSessionBackup(refreshed);
         this.scheduleNextRefresh(refreshed);
@@ -173,10 +175,12 @@ export class AuthService {
 
     try {
       const expiresAt = this.getExpiresAtMs(u.token);
-      // If token expires in less than 5 minutes or is already expired, refresh proactively
+      // If token expires in less than 5 minutes or is already expired, refresh proactively.
+      // Guard against tight refresh loops (e.g. client clock skew) if we just refreshed.
       const needsRefresh = Date.now() >= (expiresAt - 5 * 60 * 1000);
+      const refreshedRecently = Date.now() - this.lastRefreshAt < 60 * 1000;
 
-      if (needsRefresh) {
+      if (needsRefresh && !refreshedRecently) {
         const refreshed = await this.silentRefresh(u);
         if (refreshed?.token?.access_token) {
           return refreshed.token.access_token;
@@ -294,8 +298,12 @@ export class AuthService {
 
     const expiresAt = this.getExpiresAtMs(user.token);
     const now = Date.now();
-    // Refresh 5 minutes before expiry, with a minimum delay of 15 seconds
-    const delay = Math.max(expiresAt - now - (5 * 60 * 1000), 15 * 1000);
+    const rawDelay = expiresAt - now - (5 * 60 * 1000);
+    // If we just refreshed and expiresAt still appears in the past (clock skew),
+    // wait 50 minutes instead of hammering the refresh endpoint every 15 seconds.
+    const delay = (now - this.lastRefreshAt < 60 * 1000 && rawDelay < 60 * 1000)
+      ? 50 * 60 * 1000
+      : Math.max(rawDelay, 15 * 1000);
 
     this.refreshTimer = setTimeout(async () => {
       const current = this.user() || this.auth.currentUser() || this.restoreSessionFromBackupIfNeeded();

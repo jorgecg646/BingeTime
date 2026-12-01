@@ -122,4 +122,28 @@ describe('ShowStateService', () => {
       'Cloud sync failed while loading your show list.'
     );
   });
+
+  it('does not reload cloud shows when auth user object updates with the same id', async () => {
+    getAllShows.and.returnValue(Promise.resolve({ watched: [], pending: [] }));
+    createService();
+
+    authUser.set({ id: 'user-1' });
+    TestBed.flushEffects();
+    await Promise.resolve();
+    expect(getAllShows).toHaveBeenCalledTimes(1);
+
+    // Simulate token refresh replacing the User object reference for the same user id
+    authUser.set({ id: 'user-1' });
+    TestBed.flushEffects();
+    await Promise.resolve();
+    expect(getAllShows).toHaveBeenCalledTimes(1);
+
+    // Logging out and logging back in with the same id should reload
+    authUser.set(null);
+    TestBed.flushEffects();
+    authUser.set({ id: 'user-1' });
+    TestBed.flushEffects();
+    await Promise.resolve();
+    expect(getAllShows).toHaveBeenCalledTimes(2);
+  });
 });
