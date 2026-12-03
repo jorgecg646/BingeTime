@@ -19,7 +19,7 @@ Module._load = function (request, parent, isMain) {
 };
 
 process.env.DATABASE_URL = 'postgresql://test.invalid/database';
-const { handler } = require('./shows');
+const { handler } = require('../netlify/functions/shows');
 Module._load = originalLoad;
 
 const context = { clientContext: { user: { sub: 'test-user' } } };
