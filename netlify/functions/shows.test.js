@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { afterEach, beforeEach, test } = require('node:test');
 
-const database = { calls: [], error: null };
+const database = { calls: [], error: null, results: [] };
 const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === '@neondatabase/serverless') {
@@ -10,6 +10,7 @@ Module._load = function (request, parent, isMain) {
       neon: () => async (strings, ...values) => {
         database.calls.push({ strings, values });
         if (database.error) throw database.error;
+        if (database.results.length > 0) return database.results.shift();
         return [];
       }
     };
@@ -42,10 +43,12 @@ const validWatchedItem = overrides => ({
 beforeEach(() => {
   database.calls.length = 0;
   database.error = null;
+  database.results.length = 0;
 });
 
 afterEach(() => {
   database.error = null;
+  database.results.length = 0;
 });
 
 test('requires an authenticated Netlify user', async () => {
@@ -78,7 +81,7 @@ test('rejects invalid action, show ID, and watched counts before SQL', async () 
   assert.equal(database.calls.length, 0);
 });
 
-test('clamps watched ratings and stores only whitelisted show metadata', async () => {
+test('clamps watched ratings and slims show metadata to watchlist fields', async () => {
   const response = await request('POST', {
     type: 'watched',
     item: validWatchedItem({
@@ -87,8 +90,14 @@ test('clamps watched ratings and stores only whitelisted show metadata', async (
         id: 42,
         name: 'Example show',
         poster_path: null,
+        genres: ['Drama'],
+        status: 'Returning Series',
+        summary: 'Long overview text that should not be persisted',
         seasons: [{ season_number: 1, episode_count: 8, extra: 'discarded' }],
-        cast: [{ id: 7, name: 'Example actor', character: 'Lead', profile_path: null, extra: true }],
+        cast: [{ id: 7, name: 'Example actor', character: 'Lead', profile_path: null }],
+        networks: [{ id: 1, name: 'HBO', logo_path: '/hbo.png' }],
+        watch_providers: [{ provider_id: 8, provider_name: 'Netflix' }],
+        all_watch_providers: { US: [{ provider_id: 8, provider_name: 'Netflix' }] },
         recommendations: [{ id: 99 }],
         unexpected: { nested: true }
       }
@@ -96,12 +105,20 @@ test('clamps watched ratings and stores only whitelisted show metadata', async (
   });
 
   assert.equal(response.statusCode, 200);
-  const savedShow = JSON.parse(database.calls[0].values[3]);
-  assert.equal(database.calls[0].values[7], 10);
+  const inserts = database.calls.filter(c => c.strings.join(' ').includes('INSERT'));
+  const savedShow = JSON.parse(inserts[0].values[3]);
+  assert.equal(inserts[0].values[7], 10);
+  assert.match(inserts[0].values[8], /^\d{4}-\d{2}-\d{2}T/);
+  assert.match(inserts[0].values[9], /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(savedShow.poster_path, null);
+  assert.deepEqual(savedShow.genres, ['Drama']);
+  assert.equal(savedShow.status, 'Returning Series');
   assert.equal(savedShow.seasons[0].extra, undefined);
-  assert.equal(savedShow.cast[0].name, 'Example actor');
-  assert.equal(savedShow.cast[0].extra, undefined);
+  assert.equal(savedShow.summary, undefined);
+  assert.equal(savedShow.cast, undefined);
+  assert.equal(savedShow.networks, undefined);
+  assert.equal(savedShow.watch_providers, undefined);
+  assert.equal(savedShow.all_watch_providers, undefined);
   assert.equal(savedShow.recommendations, undefined);
   assert.equal(savedShow.unexpected, undefined);
 
@@ -110,7 +127,134 @@ test('clamps watched ratings and stores only whitelisted show metadata', async (
     item: validWatchedItem({ instanceId: '42_1234567890124_abcd', userRating: -3 })
   });
   assert.equal(lowerRating.statusCode, 200);
-  assert.equal(database.calls[1].values[7], 0);
+  const allInserts = database.calls.filter(c => c.strings.join(' ').includes('INSERT'));
+  assert.equal(allInserts[1].values[7], 0);
+});
+
+test('stores pending added_at and updated_at as ISO TIMESTAMPTZ and returns ms timestamps on GET', async () => {
+  const addedAt = 1_700_000_000_000;
+  const updatedAt = 1_700_000_500_000;
+  const postRes = await request('POST', {
+    type: 'pending',
+    item: {
+      id: '99_p_1',
+      show: { id: 99, name: 'Pending show' },
+      addedAt,
+      updatedAt
+    }
+  });
+  assert.equal(postRes.statusCode, 200);
+  const inserts = database.calls.filter(c => c.strings.join(' ').includes('INSERT'));
+  assert.equal(inserts[0].values[4], new Date(addedAt).toISOString());
+  assert.equal(inserts[0].values[5], new Date(updatedAt).toISOString());
+
+  database.results.push(
+    [{
+      instance_id: '42_1234567890123_abcd',
+      show_data: { id: 42, name: 'Watched show' },
+      seasons_watched: 1,
+      total_minutes: 45,
+      episodes_watched: 1,
+      user_rating: 8,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z'
+    }],
+    [{
+      pending_id: '99_p_1',
+      show_data: { id: 99, name: 'Pending show' },
+      added_at: '2026-01-03T00:00:00.000Z',
+      updated_at: '2026-01-04T00:00:00.000Z'
+    }]
+  );
+
+  const getRes = await request('GET');
+  assert.equal(getRes.statusCode, 200);
+  const body = JSON.parse(getRes.body);
+  assert.equal(body.watched[0].addedAt, Date.parse('2026-01-01T00:00:00.000Z'));
+  assert.equal(body.watched[0].updatedAt, Date.parse('2026-01-02T00:00:00.000Z'));
+  assert.equal(body.pending[0].addedAt, Date.parse('2026-01-03T00:00:00.000Z'));
+  assert.equal(body.pending[0].updatedAt, Date.parse('2026-01-04T00:00:00.000Z'));
+});
+
+test('batchUpsert validates, deduplicates, and bulk-upserts watched and pending shows', async () => {
+  const emptyBatch = await request('POST', { action: 'batchUpsert', watched: [], pending: [] });
+  assert.equal(emptyBatch.statusCode, 400);
+  assert.equal(database.calls.length, 0);
+
+  const invalidBatch = await request('POST', {
+    action: 'batchUpsert',
+    watched: [validWatchedItem(), validWatchedItem({ instanceId: 'bad', seasonsWatched: 0 })]
+  });
+  assert.equal(invalidBatch.statusCode, 400);
+  assert.equal(database.calls.length, 0);
+
+  const validBatch = await request('POST', {
+    action: 'batchUpsert',
+    watched: [
+      validWatchedItem({ instanceId: '42_1_a', userRating: 5 }),
+      validWatchedItem({ instanceId: '42_1_a', userRating: 12 }),
+      validWatchedItem({ instanceId: '43_2_b', show: { id: 43, name: 'Second show' } })
+    ],
+    pending: [
+      { id: '99_p_1', show: { id: 99, name: 'Pending 1' }, addedAt: 1_700_000_000_000 }
+    ]
+  });
+
+  assert.equal(validBatch.statusCode, 200);
+  const resBody = JSON.parse(validBatch.body);
+  assert.equal(resBody.watchedCount, 2);
+  assert.equal(resBody.pendingCount, 1);
+
+  const inserts = database.calls.filter(c => c.strings.join(' ').includes('INSERT'));
+  assert.equal(inserts.length, 2);
+  assert.deepEqual(inserts[0].values[1], ['42_1_a', '43_2_b']);
+  assert.deepEqual(inserts[0].values[7], [10, 0]);
+  assert.deepEqual(inserts[1].values[1], ['99_p_1']);
+});
+
+test('GET slims legacy show_data rows before returning them', async () => {
+  database.results.push(
+    [{
+      instance_id: '42_1234567890123_abcd',
+      show_data: {
+        id: 42,
+        name: 'Example show',
+        poster_path: '/poster.jpg',
+        genres: ['Drama'],
+        summary: 'Heavy overview',
+        cast: [{ id: 1, name: 'Actor' }],
+        networks: [{ id: 1, name: 'HBO' }],
+        all_watch_providers: { ES: [{ provider_id: 8, provider_name: 'Netflix' }] }
+      },
+      seasons_watched: 1,
+      total_minutes: 45,
+      episodes_watched: 1,
+      user_rating: 8,
+      created_at: '2026-01-01T00:00:00.000Z'
+    }],
+    [{
+      pending_id: '99_p_1',
+      show_data: {
+        id: 99,
+        name: 'Pending show',
+        poster_path: null,
+        summary: 'Heavy summary',
+        cast: [{ id: 2, name: 'Actor 2' }]
+      },
+      added_at: 1234567890123
+    }]
+  );
+
+  const response = await request('GET');
+  assert.equal(response.statusCode, 200);
+  const body = JSON.parse(response.body);
+  assert.equal(body.watched[0].show.summary, undefined);
+  assert.equal(body.watched[0].show.cast, undefined);
+  assert.equal(body.watched[0].show.networks, undefined);
+  assert.equal(body.watched[0].show.all_watch_providers, undefined);
+  assert.deepEqual(body.watched[0].show.genres, ['Drama']);
+  assert.equal(body.pending[0].show.summary, undefined);
+  assert.equal(body.pending[0].show.cast, undefined);
 });
 
 test('rejects preflights from unapproved origins and allows configured site origins', async () => {

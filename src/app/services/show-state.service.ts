@@ -1,7 +1,8 @@
 import { Injectable, signal, computed, inject, effect } from '@angular/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { forkJoin, of, Observable } from 'rxjs';
-import { TVShow, WatchedShow, PendingShow, NewEpisodeAlert, NewEpisodeInfo } from '../models';
+import { catchError } from 'rxjs/operators';
+import { TVShow, Season, WatchedShow, PendingShow, NewEpisodeAlert, NewEpisodeInfo, slimShowForStorage } from '../models';
 import { TmdbService } from './tmdb.service';
 import { AuthService } from './auth.service';
 import { SupabaseService } from './supabase.service';
@@ -34,6 +35,7 @@ export class ShowStateService {
   /** Tracks only the authenticated user's ID so token refreshes for the same user do not re-trigger cloud loads. */
   private activeUserId = computed(() => this.auth.user()?.id ?? null);
   private lastLoadedUserId: string | null = null;
+  private refreshedShowIds = new Set<number>();
 
   /** The show currently displayed in the details modal, or null if closed. */
   activeShowForDetails = signal<TVShow | null>(null);
@@ -96,12 +98,15 @@ export class ShowStateService {
       const { watched: remoteWatched, pending: remotePending } =
         await this.supabaseService.getAllShows(userId);
 
-      // --- Watched shows ---
-      if (remoteWatched.length === 0 && localWatched.length > 0) {
-        // True first login: migrate all local data to the server.
-        for (const item of localWatched) {
-          await this.supabaseService.upsertWatchedShow(userId, item);
-        }
+      // --- Watched & Pending shows ---
+      const watchedToMigrate = remoteWatched.length === 0 && localWatched.length > 0 ? localWatched : [];
+      const pendingToMigrate = remotePending.length === 0 && localPending.length > 0 ? localPending : [];
+
+      if (watchedToMigrate.length > 0 || pendingToMigrate.length > 0) {
+        await this.supabaseService.batchUpsertShows(userId, watchedToMigrate, pendingToMigrate);
+      }
+
+      if (watchedToMigrate.length > 0) {
         this.watchedShows.set(localWatched);
       } else {
         // Server has data: repair timestamps and use server as source of truth.
@@ -113,30 +118,26 @@ export class ShowStateService {
           if (ts === 0) {
             ts = baseNow - (index * 60000);
           }
-          return { ...w, addedAt: ts };
+          return { ...w, show: slimShowForStorage(w.show), addedAt: ts };
         });
 
         this.watchedShows.set(this.sortByAddedAt(repairedRemote));
       }
 
-      // --- Pending shows ---
-      if (remotePending.length === 0 && localPending.length > 0) {
-        // True first login: migrate all local pending to the server.
-        for (const item of localPending) {
-          await this.supabaseService.upsertPendingShow(userId, item);
-        }
+      if (pendingToMigrate.length > 0) {
         this.pendingShows.set(localPending);
       } else {
         // Server has data: use it as the source of truth.
         // We do NOT merge local pending items missing from the server — those
         // were intentionally deleted or moved to watched from another device.
-        this.pendingShows.set(remotePending);
+        this.pendingShows.set(remotePending.map(p => ({ ...p, show: slimShowForStorage(p.show) })));
       }
 
       // Persist the merged result to localStorage as a fresh cache.
       localStorage.setItem('watchedShows', JSON.stringify(this.watchedShows()));
       localStorage.setItem('pendingShows', JSON.stringify(this.pendingShows()));
       this.autoMigrateLegacyShows();
+      this.refreshOngoingShowsMetadata();
     } catch (err) {
       this.watchedShows.set(localWatched);
       this.pendingShows.set(localPending);
@@ -163,6 +164,9 @@ export class ShowStateService {
    */
   private migrateShowInState(oldId: number, newShow: TVShow): void {
     const user = this.auth.user();
+    const migratedWatched: WatchedShow[] = [];
+    const migratedPending: PendingShow[] = [];
+    const now = Date.now();
 
     // Update in watched shows
     this.watchedShows.update(list =>
@@ -170,16 +174,13 @@ export class ShowStateService {
         if (item.show.id === oldId || this.isNameMatching(item.show.name, newShow.name)) {
           const updatedItem: WatchedShow = {
             ...item,
-            show: {
+            show: slimShowForStorage({
               ...newShow,
               seasons: newShow.seasons && newShow.seasons.length > 0 ? newShow.seasons : item.show.seasons
-            }
+            }),
+            updatedAt: now
           };
-          if (user) {
-            this.supabaseService.upsertWatchedShow(user.id, updatedItem).catch(err =>
-              this.reportCloudSyncError('saving a migrated watched show', err)
-            );
-          }
+          migratedWatched.push(updatedItem);
           return updatedItem;
         }
         return item;
@@ -193,19 +194,22 @@ export class ShowStateService {
         if (item.show.id === oldId || this.isNameMatching(item.show.name, newShow.name)) {
           const updatedPending: PendingShow = {
             ...item,
-            show: newShow
+            show: slimShowForStorage(newShow),
+            updatedAt: now
           };
-          if (user) {
-            this.supabaseService.upsertPendingShow(user.id, updatedPending).catch(err =>
-              this.reportCloudSyncError('saving a migrated pending show', err)
-            );
-          }
+          migratedPending.push(updatedPending);
           return updatedPending;
         }
         return item;
       })
     );
     this.savePending();
+
+    if (user && (migratedWatched.length > 0 || migratedPending.length > 0)) {
+      this.supabaseService.batchUpsertShows(user.id, migratedWatched, migratedPending).catch(err =>
+        this.reportCloudSyncError('saving migrated shows', err)
+      );
+    }
   }
 
   /**
@@ -268,6 +272,7 @@ export class ShowStateService {
 
     this.tmdb.getShowDetails(show.id).subscribe(result => {
       if (result && this.isNameMatching(result.name, show.name)) {
+        this.syncShowMetadata(result);
         this.activeShowForDetails.set(result);
       } else {
         // ID mismatch! Search TMDB by name to find the exact show
@@ -294,6 +299,7 @@ export class ShowStateService {
   openDetailsById(showId: number): void {
     this.tmdb.getShowDetails(showId).subscribe(result => {
       if (result) {
+        this.syncShowMetadata(result);
         this.activeShowForDetails.set(result);
       }
     });
@@ -329,6 +335,7 @@ export class ShowStateService {
 
     this.tmdb.getShowDetails(show.id).subscribe(result => {
       if (result && this.isNameMatching(result.name, show.name)) {
+        this.syncShowMetadata(result);
         this.selectedShow.set(result);
         this.seasonsToAdd.set(0);
         this.seasonWarning.set(null);
@@ -367,7 +374,7 @@ export class ShowStateService {
     const show = this.selectedShow();
     if (!show || !show.seasons || show.seasons.length === 0) return true;
     const s = show.seasons.find(season => season.season_number === seasonNumber);
-    return s ? s.is_aired !== false : true;
+    return s ? this.isSeasonAiredRecord(s) : true;
   }
 
   /** Selects a season or warns the user if that season has not been released yet. */
@@ -375,7 +382,7 @@ export class ShowStateService {
     const show = this.selectedShow();
     if (!show) return;
     const seasonObj = show.seasons?.find(s => s.season_number === seasonNumber);
-    if (seasonObj && seasonObj.is_aired === false) {
+    if (seasonObj && !this.isSeasonAiredRecord(seasonObj)) {
       const airMsg = seasonObj.air_date ? ` (airs on ${seasonObj.air_date})` : '';
       this.seasonWarning.set(`Not possible to add Season ${seasonNumber} because it has not been released yet${airMsg}. Please select released seasons.`);
       return;
@@ -394,7 +401,7 @@ export class ShowStateService {
     if (!show || seasons === 0) return;
 
     // Check if any of the selected seasons (1..seasons) are unreleased
-    const unreleased = show.seasons?.find(s => s.season_number <= seasons && s.is_aired === false);
+    const unreleased = show.seasons?.find(s => s.season_number <= seasons && !this.isSeasonAiredRecord(s));
     if (unreleased) {
       const airMsg = unreleased.air_date ? ` (airs on ${unreleased.air_date})` : '';
       this.seasonWarning.set(`Not possible to add because Season ${unreleased.season_number} has not been released yet${airMsg}.`);
@@ -461,12 +468,13 @@ export class ShowStateService {
     const now = Date.now();
     const newInstance: WatchedShow = {
       instanceId: show.id.toString() + '_' + now.toString() + '_' + Math.random().toString(36).substr(2, 5),
-      show: show,
+      show: slimShowForStorage(show),
       seasonsWatched: seasons,
       totalMinutes: t.minutes,
       episodesWatched: t.episodes,
       userRating: 0,
-      addedAt: now
+      addedAt: now,
+      updatedAt: now
     };
     this.watchedShows.update(list => this.sortByAddedAt([newInstance, ...list.filter(w => w.instanceId !== newInstance.instanceId)]));
     this.removePending(show.id);
@@ -481,6 +489,20 @@ export class ShowStateService {
   }
 
   /**
+   * Evaluates whether a season record has already aired, preferring its air_date
+   * over a potentially stale persisted is_aired flag.
+   */
+  private isSeasonAiredRecord(season: Season, now = new Date()): boolean {
+    if (season.air_date) {
+      const airTime = new Date(season.air_date).getTime();
+      if (!Number.isNaN(airTime)) {
+        return airTime <= now.getTime();
+      }
+    }
+    return season.is_aired !== false;
+  }
+
+  /**
    * Returns the maximum number of seasons that have already aired for a show.
    * Prevents adding unreleased upcoming seasons.
    */
@@ -488,8 +510,126 @@ export class ShowStateService {
     if (!show || !show.seasons || show.seasons.length === 0) {
       return show?.number_of_seasons || 1;
     }
-    const aired = show.seasons.filter(s => s.is_aired !== false);
+    const aired = show.seasons.filter(s => this.isSeasonAiredRecord(s));
     return aired.length > 0 ? aired.length : 1;
+  }
+
+  /**
+   * Syncs freshly fetched TMDB show metadata (e.g. new seasons, updated air status)
+   * into any matching entries in watchedShows and pendingShows.
+   */
+  syncShowMetadata(freshShow: TVShow): void {
+    if (!freshShow || !freshShow.id) return;
+
+    const user = this.auth.user();
+    const updatedWatchedItems: WatchedShow[] = [];
+
+    this.watchedShows.update(list =>
+      list.map(w => {
+        if (w.show.id !== freshShow.id) return w;
+
+        const mergedShow: TVShow = slimShowForStorage({
+          ...w.show,
+          ...freshShow,
+          seasons: freshShow.seasons && freshShow.seasons.length > 0 ? freshShow.seasons : w.show.seasons
+        });
+
+        const seasonsChanged =
+          w.show.number_of_seasons !== mergedShow.number_of_seasons ||
+          w.show.status !== mergedShow.status ||
+          w.show.episode_run_time !== mergedShow.episode_run_time ||
+          JSON.stringify(w.show.seasons || []) !== JSON.stringify(mergedShow.seasons || []);
+
+        if (!seasonsChanged) return w;
+
+        const t = this.calculateTime(mergedShow, w.seasonsWatched);
+        const updated: WatchedShow = {
+          ...w,
+          show: mergedShow,
+          totalMinutes: t.minutes,
+          episodesWatched: t.episodes,
+          updatedAt: Date.now()
+        };
+        updatedWatchedItems.push(updated);
+        return updated;
+      })
+    );
+
+    if (updatedWatchedItems.length > 0) {
+      this.save();
+    }
+
+    const updatedPendingItems: PendingShow[] = [];
+    this.pendingShows.update(list =>
+      list.map(p => {
+        if (p.show.id !== freshShow.id) return p;
+
+        const mergedShow: TVShow = slimShowForStorage({
+          ...p.show,
+          ...freshShow,
+          seasons: freshShow.seasons && freshShow.seasons.length > 0 ? freshShow.seasons : p.show.seasons
+        });
+
+        const seasonsChanged =
+          p.show.number_of_seasons !== mergedShow.number_of_seasons ||
+          p.show.status !== mergedShow.status ||
+          JSON.stringify(p.show.seasons || []) !== JSON.stringify(mergedShow.seasons || []);
+
+        if (!seasonsChanged) return p;
+
+        const updated: PendingShow = { ...p, show: mergedShow, updatedAt: Date.now() };
+        updatedPendingItems.push(updated);
+        return updated;
+      })
+    );
+
+    if (updatedPendingItems.length > 0) {
+      this.savePending();
+    }
+
+    if (user && (updatedWatchedItems.length > 0 || updatedPendingItems.length > 0)) {
+      this.supabaseService.batchUpsertShows(user.id, updatedWatchedItems, updatedPendingItems).catch(err =>
+        this.reportCloudSyncError('updating show metadata', err)
+      );
+    }
+  }
+
+  /**
+   * Refreshes TMDB metadata for ongoing or recently airing watched shows so newly
+   * released seasons can be incremented immediately without reopening the details modal.
+   */
+  refreshOngoingShowsMetadata(force = false): void {
+    if (typeof this.tmdb?.getShowDetails !== 'function') return;
+
+    const watched = this.watchedShows();
+    if (watched.length === 0) return;
+
+    const idsToRefresh = [...new Set(
+      watched
+        .filter(w => {
+          if (!force && this.refreshedShowIds.has(w.show.id)) return false;
+          const isOngoing = !w.show.status || (w.show.status !== 'Ended' && w.show.status !== 'Canceled');
+          const hasUnairedSeason = w.show.seasons?.some(s => !this.isSeasonAiredRecord(s)) ?? false;
+          return isOngoing || hasUnairedSeason;
+        })
+        .map(w => w.show.id)
+    )];
+
+    if (idsToRefresh.length === 0) return;
+
+    for (const id of idsToRefresh) {
+      this.refreshedShowIds.add(id);
+    }
+
+    forkJoin(
+      idsToRefresh.map(id => this.tmdb.getShowDetails(id).pipe(catchError(() => of(null))))
+    ).subscribe(results => {
+      for (const result of results) {
+        if (result) {
+          this.syncShowMetadata(result);
+        }
+      }
+    });
   }
 
   /**
@@ -507,7 +647,7 @@ export class ShowStateService {
     let updatedItem: WatchedShow | null = null;
     this.watchedShows.update(list => list.map(w => {
       if (w.instanceId === item.instanceId) {
-        updatedItem = { ...w, seasonsWatched: newSeasons, totalMinutes: t.minutes, episodesWatched: t.episodes };
+        updatedItem = { ...w, seasonsWatched: newSeasons, totalMinutes: t.minutes, episodesWatched: t.episodes, updatedAt: Date.now() };
         return updatedItem;
       }
       return w;
@@ -547,7 +687,7 @@ export class ShowStateService {
     let updatedItem: WatchedShow | null = null;
     this.watchedShows.update(list => list.map(w => {
       if (w.instanceId === item.instanceId) {
-        updatedItem = { ...w, userRating: rating };
+        updatedItem = { ...w, userRating: rating, updatedAt: Date.now() };
         return updatedItem;
       }
       return w;
@@ -569,10 +709,12 @@ export class ShowStateService {
    */
   addToPending(show: TVShow): void {
     if (this.isInPending(show.id)) return;
+    const now = Date.now();
     const entry: PendingShow = {
-      id: show.id.toString() + '_p_' + Date.now(),
-      show,
-      addedAt: Date.now()
+      id: show.id.toString() + '_p_' + now,
+      show: slimShowForStorage(show),
+      addedAt: now,
+      updatedAt: now
     };
     this.pendingShows.update(list => [entry, ...list]);
     this.savePending();
@@ -636,6 +778,9 @@ export class ShowStateService {
    * @param force - If true, bypasses the 24-hour cooldown.
    */
   checkForNewEpisodes(force = false): void {
+    if (force) {
+      this.refreshOngoingShowsMetadata(true);
+    }
     const watched = this.watchedShows();
     if (watched.length === 0) return;
 
@@ -827,8 +972,14 @@ export class ShowStateService {
           modified = true;
         }
 
+        const slimmedShow = w.show ? slimShowForStorage(w.show) : w.show;
+        if (w.show && JSON.stringify(slimmedShow) !== JSON.stringify(w.show)) {
+          modified = true;
+        }
+
         const item: WatchedShow = {
           ...w,
+          show: slimmedShow,
           instanceId,
           addedAt: ts
         };
@@ -859,7 +1010,20 @@ export class ShowStateService {
    */
   private loadPendingFromStorage(): PendingShow[] {
     try {
-      return JSON.parse(localStorage.getItem('pendingShows') || '[]');
+      const data = JSON.parse(localStorage.getItem('pendingShows') || '[]');
+      if (!Array.isArray(data)) return [];
+      let modified = false;
+      const list = data.map((p: PendingShow) => {
+        const slimmedShow = p.show ? slimShowForStorage(p.show) : p.show;
+        if (p.show && JSON.stringify(slimmedShow) !== JSON.stringify(p.show)) {
+          modified = true;
+        }
+        return { ...p, show: slimmedShow };
+      });
+      if (modified) {
+        localStorage.setItem('pendingShows', JSON.stringify(list));
+      }
+      return list;
     } catch {
       return [];
     }

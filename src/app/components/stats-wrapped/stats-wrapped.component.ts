@@ -1,6 +1,8 @@
-import { Component, signal, computed, inject, ElementRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
+import { Component, signal, computed, inject, effect, ElementRef, ViewChild, ChangeDetectionStrategy } from '@angular/core';
 import { DecimalPipe } from '@angular/common';
 import { RouterLink } from '@angular/router';
+import { forkJoin, of } from 'rxjs';
+import { catchError } from 'rxjs/operators';
 import { ShowStateService } from '../../services/show-state.service';
 import { TmdbService } from '../../services/tmdb.service';
 import { TVShow } from '../../models';
@@ -370,7 +372,42 @@ export class StatsWrappedComponent {
   isGeneratingPng = signal<boolean>(false);
   isCopied = signal<boolean>(false);
 
+  private showDetailsMap = signal<Record<number, TVShow>>({});
+  private fetchedDetailIds = new Set<number>();
+
   @ViewChild('storyCardContainer') storyCardRef?: ElementRef<HTMLDivElement>;
+
+  constructor() {
+    effect(() => {
+      if (typeof this.tmdb?.getShowDetails !== 'function') return;
+      const missingIds = [...new Set(
+        this.state.watchedShows()
+          .filter(w => (!w.show.networks?.length || !w.show.cast?.length) && !this.fetchedDetailIds.has(w.show.id))
+          .map(w => w.show.id)
+      )];
+      if (missingIds.length === 0) return;
+
+      for (const id of missingIds) {
+        this.fetchedDetailIds.add(id);
+      }
+
+      forkJoin(
+        missingIds.map(id => this.tmdb.getShowDetails(id).pipe(catchError(() => of(null))))
+      ).subscribe(details => {
+        const additions: Record<number, TVShow> = {};
+        for (const detail of details) {
+          if (detail) additions[detail.id] = detail;
+        }
+        if (Object.keys(additions).length > 0) {
+          this.showDetailsMap.update(prev => ({ ...prev, ...additions }));
+        }
+      });
+    });
+  }
+
+  private getEnrichedShow(show: TVShow): TVShow {
+    return this.showDetailsMap()[show.id] ?? show;
+  }
 
   averageUserRating = computed(() => {
     const rated = this.state.watchedShows().filter(w => w.userRating > 0);
@@ -399,7 +436,7 @@ export class StatsWrappedComponent {
     const shows = this.state.watchedShows();
     if (!shows.length) return [];
     const map = new Map<string, { count: number; logoUrl?: string; minutes: number }>();
-    shows.forEach(w => (w.show.networks || []).forEach(net => {
+    shows.forEach(w => (this.getEnrichedShow(w.show).networks || []).forEach(net => {
       const e = map.get(net.name) || { count: 0, logoUrl: net.logo_path || undefined, minutes: 0 };
       e.count++; e.minutes += (w.totalMinutes || 0);
       if (!e.logoUrl && net.logo_path) e.logoUrl = net.logo_path;
@@ -415,7 +452,7 @@ export class StatsWrappedComponent {
     const shows = this.state.watchedShows();
     if (!shows.length) return null;
     const map = new Map<number, { name: string; profilePath?: string; shows: Set<string> }>();
-    shows.forEach(w => (w.show.cast || []).forEach(c => {
+    shows.forEach(w => (this.getEnrichedShow(w.show).cast || []).forEach(c => {
       if (!map.has(c.id)) {
         map.set(c.id, {
           name: c.name,
@@ -446,7 +483,7 @@ export class StatsWrappedComponent {
 
     // New metrics
     const genres = new Set(shows.flatMap(w => w.show.genres || []));
-    const platforms = new Set(shows.flatMap(w => (w.show.networks || []).map(n => n.name)));
+    const platforms = new Set(shows.flatMap(w => (this.getEnrichedShow(w.show).networks || []).map(n => n.name)));
     const longShows = shows.filter(w => (w.seasonsWatched || 0) >= 4).length;
 
     const totalEps = this.state.totalEpisodes();

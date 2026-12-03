@@ -1,6 +1,7 @@
 const { neon } = require('@neondatabase/serverless');
 
 let sql;
+let schemaReadyPromise = null;
 
 // Lazy initialization to avoid crashes on cold start if env var is missing
 const getDb = () => {
@@ -13,6 +14,62 @@ const getDb = () => {
 
   sql = neon(databaseUrl);
   return sql;
+};
+
+const ensureSchema = async db => {
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      await db`
+        CREATE TABLE IF NOT EXISTS watched_shows (
+          user_id VARCHAR(64) NOT NULL,
+          instance_id VARCHAR(128) NOT NULL,
+          show_id INTEGER NOT NULL,
+          show_data JSONB NOT NULL,
+          seasons_watched INTEGER NOT NULL DEFAULT 1,
+          total_minutes INTEGER NOT NULL DEFAULT 0,
+          episodes_watched INTEGER NOT NULL DEFAULT 0,
+          user_rating INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (user_id, instance_id)
+        )
+      `;
+      await db`
+        CREATE TABLE IF NOT EXISTS pending_shows (
+          user_id VARCHAR(64) NOT NULL,
+          pending_id VARCHAR(128) NOT NULL,
+          show_id INTEGER NOT NULL,
+          show_data JSONB NOT NULL,
+          added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (user_id, pending_id)
+        )
+      `;
+      await db`ALTER TABLE watched_shows ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
+      await db`ALTER TABLE pending_shows ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
+      await db`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'pending_shows'
+              AND column_name = 'added_at'
+              AND data_type IN ('bigint', 'integer', 'numeric')
+          ) THEN
+            ALTER TABLE pending_shows
+              ALTER COLUMN added_at TYPE TIMESTAMPTZ
+              USING to_timestamp(added_at::double precision / 1000.0);
+            ALTER TABLE pending_shows
+              ALTER COLUMN added_at SET DEFAULT NOW();
+          END IF;
+        END $$
+      `;
+    })().catch(error => {
+      schemaReadyPromise = null;
+      throw error;
+    });
+  }
+  return schemaReadyPromise;
 };
 
 const normalizeOrigin = value => {
@@ -144,34 +201,12 @@ const sanitizeShow = show => {
       sanitized[key] = show[key];
     }
   };
-  const sanitizeProviders = providers => {
-    if (!Array.isArray(providers)) return [];
-    return providers.slice(0, 20).flatMap(provider => {
-      if (!isRecord(provider) || !isIntegerInRange(provider.provider_id, 0, MAX_SHOW_ID) ||
-          !isBoundedString(provider.provider_name, 100)) {
-        return [];
-      }
-
-      const cleanProvider = {
-        provider_id: provider.provider_id,
-        provider_name: provider.provider_name.trim()
-      };
-      if (typeof provider.logo_path === 'string' && provider.logo_path.length <= 2048) {
-        cleanProvider.logo_path = provider.logo_path;
-      }
-      if (isIntegerInRange(provider.display_priority, 0, 10000)) {
-        cleanProvider.display_priority = provider.display_priority;
-      }
-      return [cleanProvider];
-    });
-  };
 
   addString('original_name', 300);
   addString('localized_name', 300);
   addString('poster_path', 2048);
   addString('backdrop_path', 2048);
   addString('first_air_date', 20);
-  addString('summary', 2000);
   addString('status', 100);
   addNumber('popularity', 0, 1_000_000_000);
   addNumber('rating', 0, 10);
@@ -217,56 +252,6 @@ const sanitizeShow = show => {
       .filter(genre => typeof genre === 'string' && genre.length <= 100)
       .slice(0, 20);
   }
-  if (Array.isArray(show.watch_providers)) {
-    sanitized.watch_providers = sanitizeProviders(show.watch_providers);
-  }
-  if (isRecord(show.all_watch_providers)) {
-    sanitized.all_watch_providers = Object.entries(show.all_watch_providers)
-      .filter(([country]) => /^[A-Z]{2}$/.test(country))
-      .slice(0, 50)
-      .reduce((all, [country, providers]) => {
-        all[country] = sanitizeProviders(providers);
-        return all;
-      }, {});
-  }
-  if (Array.isArray(show.networks)) {
-    sanitized.networks = show.networks.slice(0, 30).flatMap(network => {
-      if (!isRecord(network) ||
-          !isIntegerInRange(network.id, 0, MAX_SHOW_ID) ||
-          !isBoundedString(network.name, 100)) {
-        return [];
-      }
-      return [{
-        id: network.id,
-        name: network.name.trim(),
-        logo_path: typeof network.logo_path === 'string' && network.logo_path.length <= 2048
-          ? network.logo_path
-          : null
-      }];
-    });
-  }
-  if (Array.isArray(show.cast)) {
-    sanitized.cast = show.cast.slice(0, 50).flatMap(member => {
-      if (!isRecord(member) ||
-          !isIntegerInRange(member.id, 0, MAX_SHOW_ID) ||
-          !isBoundedString(member.name, 150)) {
-        return [];
-      }
-
-      const cleanMember = {
-        id: member.id,
-        name: member.name.trim(),
-        character: typeof member.character === 'string' && member.character.length <= 200
-          ? member.character
-          : ''
-      };
-      cleanMember.profile_path = typeof member.profile_path === 'string' &&
-        member.profile_path.length <= 2048
-        ? member.profile_path
-        : null;
-      return [cleanMember];
-    });
-  }
   if (isIntegerInRange(show.rank, 1, 250)) {
     sanitized.rank = show.rank;
   }
@@ -275,6 +260,82 @@ const sanitizeShow = show => {
 };
 
 const isValidIdentifier = value => isBoundedString(value, 128);
+
+const isValidTimestampMs = value =>
+  Number.isSafeInteger(value) && value > 0 && Number.isFinite(new Date(value).getTime());
+
+const toTimestampMs = value => {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    if (/^\d+$/.test(value.trim())) {
+      const num = Number(value.trim());
+      return Number.isFinite(num) ? num : undefined;
+    }
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  return undefined;
+};
+
+const MAX_BATCH_ITEMS = 500;
+
+const validateWatchedItem = item => {
+  if (!isRecord(item)) return { error: 'Invalid watched show data.' };
+  const show = sanitizeShow(item.show);
+  if (!show) return { error: 'Invalid show data.' };
+
+  if (!isValidIdentifier(item.instanceId) ||
+      !isIntegerInRange(item.seasonsWatched, 1, 1000) ||
+      !isIntegerInRange(item.totalMinutes, 0, 100_000_000) ||
+      !isIntegerInRange(item.episodesWatched, 1, 100_000) ||
+      typeof item.userRating !== 'number' || !Number.isFinite(item.userRating) ||
+      (item.addedAt !== undefined && !isValidTimestampMs(item.addedAt)) ||
+      (item.updatedAt !== undefined && !isValidTimestampMs(item.updatedAt))) {
+    return { error: 'Invalid watched show data.' };
+  }
+
+  return {
+    value: {
+      instanceId: item.instanceId,
+      showId: show.id,
+      showData: JSON.stringify(show),
+      seasonsWatched: item.seasonsWatched,
+      totalMinutes: item.totalMinutes,
+      episodesWatched: item.episodesWatched,
+      userRating: Math.round(Math.min(10, Math.max(0, item.userRating))),
+      createdAt: item.addedAt ? new Date(item.addedAt).toISOString() : new Date().toISOString(),
+      updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : new Date().toISOString()
+    }
+  };
+};
+
+const validatePendingItem = item => {
+  if (!isRecord(item)) return { error: 'Invalid pending show data.' };
+  const show = sanitizeShow(item.show);
+  if (!show) return { error: 'Invalid show data.' };
+
+  if (!isValidIdentifier(item.id) ||
+      !isValidTimestampMs(item.addedAt) ||
+      (item.updatedAt !== undefined && !isValidTimestampMs(item.updatedAt))) {
+    return { error: 'Invalid pending show data.' };
+  }
+
+  return {
+    value: {
+      pendingId: item.id,
+      showId: show.id,
+      showData: JSON.stringify(show),
+      addedAt: new Date(item.addedAt).toISOString(),
+      updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : new Date().toISOString()
+    }
+  };
+};
 
 exports.handler = async (event, context) => {
   const method = event.httpMethod;
@@ -314,36 +375,44 @@ exports.handler = async (event, context) => {
   try {
     if (method === 'GET') {
       const db = getDb();
+      await ensureSchema(db);
       // Fetch both watched and pending shows for the user
       const [watchedRows, pendingRows] = await Promise.all([
         db`
-          SELECT instance_id, show_data, seasons_watched, total_minutes, episodes_watched, user_rating, created_at
+          SELECT instance_id, show_data, seasons_watched, total_minutes, episodes_watched, user_rating, created_at, updated_at
           FROM watched_shows
           WHERE user_id = ${userId}
           ORDER BY created_at DESC
         `,
         db`
-          SELECT pending_id, show_data, added_at
+          SELECT pending_id, show_data, added_at, updated_at
           FROM pending_shows
           WHERE user_id = ${userId}
           ORDER BY added_at DESC
         `,
       ]);
 
+      const parseShowData = raw => {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return sanitizeShow(parsed) || parsed;
+      };
+
       const watched = watchedRows.map(row => ({
         instanceId: row.instance_id,
-        show: typeof row.show_data === 'string' ? JSON.parse(row.show_data) : row.show_data,
+        show: parseShowData(row.show_data),
         seasonsWatched: row.seasons_watched,
         totalMinutes: row.total_minutes,
         episodesWatched: row.episodes_watched,
         userRating: row.user_rating,
-        addedAt: row.created_at ? new Date(row.created_at).getTime() : undefined
+        addedAt: toTimestampMs(row.created_at),
+        updatedAt: toTimestampMs(row.updated_at)
       }));
 
       const pending = pendingRows.map(row => ({
         id: row.pending_id,
-        show: typeof row.show_data === 'string' ? JSON.parse(row.show_data) : row.show_data,
-        addedAt: Number(row.added_at)
+        show: parseShowData(row.show_data),
+        addedAt: toTimestampMs(row.added_at),
+        updatedAt: toTimestampMs(row.updated_at)
       }));
 
       return respond(200, { watched, pending });
@@ -387,72 +456,171 @@ exports.handler = async (event, context) => {
         return respond(200, { success: true });
       }
 
+      // Handle batch upsert of watched and/or pending shows
+      if (body.action === 'batchUpsert') {
+        const rawWatched = body.watched === undefined ? [] : body.watched;
+        const rawPending = body.pending === undefined ? [] : body.pending;
+        if (!Array.isArray(rawWatched) || !Array.isArray(rawPending) ||
+            rawWatched.length > MAX_BATCH_ITEMS || rawPending.length > MAX_BATCH_ITEMS ||
+            (rawWatched.length === 0 && rawPending.length === 0)) {
+          return respond(400, { error: 'Invalid batch upsert request.' });
+        }
+
+        const watchedMap = new Map();
+        for (const rawItem of rawWatched) {
+          const validated = validateWatchedItem(rawItem);
+          if (validated.error) return respond(400, { error: validated.error });
+          watchedMap.set(validated.value.instanceId, validated.value);
+        }
+
+        const pendingMap = new Map();
+        for (const rawItem of rawPending) {
+          const validated = validatePendingItem(rawItem);
+          if (validated.error) return respond(400, { error: validated.error });
+          pendingMap.set(validated.value.pendingId, validated.value);
+        }
+
+        const watchedItems = Array.from(watchedMap.values());
+        const pendingItems = Array.from(pendingMap.values());
+        const db = getDb();
+        await ensureSchema(db);
+
+        const queries = [];
+        if (watchedItems.length > 0) {
+          queries.push(db`
+            INSERT INTO watched_shows (
+              user_id, instance_id, show_id, show_data,
+              seasons_watched, total_minutes, episodes_watched, user_rating,
+              created_at, updated_at
+            )
+            SELECT
+              ${userId},
+              u.instance_id,
+              u.show_id,
+              u.show_data::jsonb,
+              u.seasons_watched,
+              u.total_minutes,
+              u.episodes_watched,
+              u.user_rating,
+              u.created_at::timestamptz,
+              u.updated_at::timestamptz
+            FROM UNNEST(
+              ${watchedItems.map(i => i.instanceId)}::text[],
+              ${watchedItems.map(i => i.showId)}::int4[],
+              ${watchedItems.map(i => i.showData)}::text[],
+              ${watchedItems.map(i => i.seasonsWatched)}::int4[],
+              ${watchedItems.map(i => i.totalMinutes)}::int4[],
+              ${watchedItems.map(i => i.episodesWatched)}::int4[],
+              ${watchedItems.map(i => i.userRating)}::int4[],
+              ${watchedItems.map(i => i.createdAt)}::text[],
+              ${watchedItems.map(i => i.updatedAt)}::text[]
+            ) AS u(
+              instance_id, show_id, show_data,
+              seasons_watched, total_minutes, episodes_watched, user_rating,
+              created_at, updated_at
+            )
+            ON CONFLICT (user_id, instance_id) DO UPDATE SET
+              show_data        = EXCLUDED.show_data,
+              seasons_watched  = EXCLUDED.seasons_watched,
+              total_minutes    = EXCLUDED.total_minutes,
+              episodes_watched = EXCLUDED.episodes_watched,
+              user_rating      = EXCLUDED.user_rating,
+              updated_at       = EXCLUDED.updated_at
+          `);
+        }
+
+        if (pendingItems.length > 0) {
+          queries.push(db`
+            INSERT INTO pending_shows (
+              user_id, pending_id, show_id, show_data, added_at, updated_at
+            )
+            SELECT
+              ${userId},
+              u.pending_id,
+              u.show_id,
+              u.show_data::jsonb,
+              u.added_at::timestamptz,
+              u.updated_at::timestamptz
+            FROM UNNEST(
+              ${pendingItems.map(i => i.pendingId)}::text[],
+              ${pendingItems.map(i => i.showId)}::int4[],
+              ${pendingItems.map(i => i.showData)}::text[],
+              ${pendingItems.map(i => i.addedAt)}::text[],
+              ${pendingItems.map(i => i.updatedAt)}::text[]
+            ) AS u(pending_id, show_id, show_data, added_at, updated_at)
+            ON CONFLICT (user_id, pending_id) DO UPDATE SET
+              show_data  = EXCLUDED.show_data,
+              added_at   = EXCLUDED.added_at,
+              updated_at = EXCLUDED.updated_at
+          `);
+        }
+
+        await Promise.all(queries);
+        return respond(200, {
+          success: true,
+          watchedCount: watchedItems.length,
+          pendingCount: pendingItems.length
+        });
+      }
+
       // Handle single upsert of watched or pending show
       const { type, item } = body;
       if (body.action !== undefined || !isRecord(item)) {
         return respond(400, { error: 'Invalid show request.' });
       }
 
-      const show = sanitizeShow(item.show);
-      if (!show) {
-        return respond(400, { error: 'Invalid show data.' });
-      }
-
       if (type === 'watched') {
-        if (!isValidIdentifier(item.instanceId) ||
-            !isIntegerInRange(item.seasonsWatched, 1, 1000) ||
-            !isIntegerInRange(item.totalMinutes, 0, 100_000_000) ||
-            !isIntegerInRange(item.episodesWatched, 1, 100_000) ||
-            typeof item.userRating !== 'number' || !Number.isFinite(item.userRating) ||
-            (item.addedAt !== undefined &&
-              (!Number.isSafeInteger(item.addedAt) || item.addedAt <= 0 ||
-                !Number.isFinite(new Date(item.addedAt).getTime())))) {
-          return respond(400, { error: 'Invalid watched show data.' });
+        const validated = validateWatchedItem(item);
+        if (validated.error) {
+          return respond(400, { error: validated.error });
         }
-
-        const createdAt = item.addedAt ? new Date(item.addedAt).toISOString() : new Date().toISOString();
-        const userRating = Math.round(Math.min(10, Math.max(0, item.userRating)));
+        const v = validated.value;
         const db = getDb();
+        await ensureSchema(db);
         await db`
-          INSERT INTO watched_shows (user_id, instance_id, show_id, show_data, seasons_watched, total_minutes, episodes_watched, user_rating, created_at)
+          INSERT INTO watched_shows (user_id, instance_id, show_id, show_data, seasons_watched, total_minutes, episodes_watched, user_rating, created_at, updated_at)
           VALUES (
             ${userId},
-            ${item.instanceId},
-            ${show.id},
-            ${JSON.stringify(show)},
-            ${item.seasonsWatched},
-            ${item.totalMinutes},
-            ${item.episodesWatched},
-            ${userRating},
-            ${createdAt}
+            ${v.instanceId},
+            ${v.showId},
+            ${v.showData},
+            ${v.seasonsWatched},
+            ${v.totalMinutes},
+            ${v.episodesWatched},
+            ${v.userRating},
+            ${v.createdAt},
+            ${v.updatedAt}
           )
           ON CONFLICT (user_id, instance_id) DO UPDATE SET
             show_data        = EXCLUDED.show_data,
             seasons_watched  = EXCLUDED.seasons_watched,
             total_minutes    = EXCLUDED.total_minutes,
             episodes_watched = EXCLUDED.episodes_watched,
-            user_rating      = EXCLUDED.user_rating
+            user_rating      = EXCLUDED.user_rating,
+            updated_at       = EXCLUDED.updated_at
         `;
       } else if (type === 'pending') {
-        if (!isValidIdentifier(item.id) ||
-            !Number.isSafeInteger(item.addedAt) || item.addedAt <= 0 ||
-            !Number.isFinite(new Date(item.addedAt).getTime())) {
-          return respond(400, { error: 'Invalid pending show data.' });
+        const validated = validatePendingItem(item);
+        if (validated.error) {
+          return respond(400, { error: validated.error });
         }
-
+        const v = validated.value;
         const db = getDb();
+        await ensureSchema(db);
         await db`
-          INSERT INTO pending_shows (user_id, pending_id, show_id, show_data, added_at)
+          INSERT INTO pending_shows (user_id, pending_id, show_id, show_data, added_at, updated_at)
           VALUES (
             ${userId},
-            ${item.id},
-            ${show.id},
-            ${JSON.stringify(show)},
-            ${item.addedAt}
+            ${v.pendingId},
+            ${v.showId},
+            ${v.showData},
+            ${v.addedAt},
+            ${v.updatedAt}
           )
           ON CONFLICT (user_id, pending_id) DO UPDATE SET
-            show_data = EXCLUDED.show_data,
-            added_at  = EXCLUDED.added_at
+            show_data  = EXCLUDED.show_data,
+            added_at   = EXCLUDED.added_at,
+            updated_at = EXCLUDED.updated_at
         `;
       } else {
         return respond(400, { error: 'Invalid show type.' });

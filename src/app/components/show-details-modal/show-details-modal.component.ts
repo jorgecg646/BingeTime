@@ -201,11 +201,11 @@ import { TmdbService } from '../../services/tmdb.service';
                                   <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M20 12H4"></path></svg>
                                 </button>
                                 <span class="text-xs font-black px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                                  {{ item.seasonsWatched }}/{{ item.show.number_of_seasons }}
+                                  {{ item.seasonsWatched }}/{{ show()!.number_of_seasons || item.show.number_of_seasons }}
                                 </span>
                                 <button 
                                   (click)="state.changeSeason(item, 1)" 
-                                  [disabled]="item.seasonsWatched >= state.getMaxAiredSeasons(item.show)"
+                                  [disabled]="item.seasonsWatched >= state.getMaxAiredSeasons(show()!)"
                                   class="p-1 text-zinc-400 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed hover:bg-white/10 rounded transition-all" 
                                   title="Add season">
                                   <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"></path></svg>

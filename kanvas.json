@@ -35,7 +35,7 @@
     {
       "id": "PR-02",
       "title": "Optimize change detection in measured hot spots",
-      "state": "todo",
+      "state": "proposed",
       "group": "PR",
       "deps": ["PR-08"],
       "at": "2026-10-28T20:55:01Z",
@@ -325,7 +325,7 @@
     {
       "id": "DC-01",
       "title": "Document codebase architecture and modules for AI context",
-      "state": "review",
+      "state": "done",
       "group": "DC",
       "at": "2026-10-29T16:32:03Z",
       "by": "antigravity",
@@ -428,6 +428,151 @@
           "at": "2026-10-29T17:08:54Z",
           "by": "agent",
           "text": "Cloud sync now rejects oversized/malformed requests, stores whitelisted metadata, clamps ratings, sanitizes server errors, and restricts CORS. Authenticated requests are limited to 300 per user per rolling minute; excess requests receive 429 with Retry-After. Added pnpm test:api; all 7 tests and JavaScript syntax checks pass. Please review the validation and burst tests. Limiter state is per warm Netlify function instance, not shared across instances/cold starts; globally coordinated enforcement would need a shared store."
+        }
+      ]
+    },
+    {
+      "id": "PR-09",
+      "title": "Defer modals and trim CSS to meet bundle budgets",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "The initial bundle is 534.98 kB (34.98 kB over the 500 kB budget) and auth.component.ts styles are 6.05 kB (over the 4 kB budget). Use Angular @defer for modals (details, season picker, person) and below-the-fold sections, and trim auth component styles so pnpm build passes with zero budget warnings."
+    },
+    {
+      "id": "PR-10",
+      "title": "Deduplicate and rate-limit TMDB startup requests",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Share /tv/{id} responses between TmdbService.getShowDetails and getRecentEpisodes, and cap concurrent requests in checkForNewEpisodes and refreshOngoingShowsMetadata (e.g. max 5 in-flight) to cut API calls and prevent TMDB 429 rate-limiting on large watchlists."
+    },
+    {
+      "id": "PR-11",
+      "title": "Migrate to Angular zoneless change detection",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "App state already uses Angular 19 signals and most components use OnPush. Audit remaining components (home, auth, adsense), enable provideExperimentalZonelessChangeDetection(), and remove zone.js (~34.6 kB raw from polyfills) once all tests and core flows pass."
+    },
+    {
+      "id": "PR-12",
+      "title": "Add TTL persistence and size caps to TMDB caches",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Cap in-memory Map caches in TmdbService to prevent unbounded growth during long sessions, and add a short-TTL persisted cache for show/season details so page reloads do not re-fetch unchanged TMDB data."
+    },
+    {
+      "id": "PR-13",
+      "title": "Defer global modals to cut initial bundle under 500 kB",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Production build currently emits a 534.98 kB initial bundle (34.98 kB over the 500 kB budget). Wrap ShowDetailsModalComponent, PersonModalComponent, and RegionModalComponent in @defer blocks in AppComponent so they lazy-load only when opened, bringing the initial bundle below 500 kB."
+    },
+    {
+      "id": "PR-14",
+      "title": "Reduce AuthComponent styles below 4 kB budget",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Production build warns that AuthComponent component CSS is 6.05 kB (2.05 kB over the 4 kB anyComponentStyle budget). Refactor redundant CSS rules into Tailwind utilities or shared styles so ng build passes with zero style budget warnings."
+    },
+    {
+      "id": "PR-15",
+      "title": "Deduplicate in-flight TMDB requests and cap batch concurrency",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Share in-flight getShowDetails/getSeasonDetails observables with shareReplay(1) to prevent duplicate concurrent HTTP calls, combine episode-alert and ongoing-season checks so each show is fetched once, and bound forkJoin/batch refreshes with limited concurrency (e.g., 4 at a time) for large watchlists."
+    },
+    {
+      "id": "PR-16",
+      "title": "Adopt NgOptimizedImage with TMDB loader for posters and hero backdrops",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "Configure a custom TMDB image loader and NgOptimizedImage (ngSrc, priority on the hero backdrop, responsive sizes on poster grids) to improve LCP and avoid downloading oversized w500/original images on mobile viewports."
+    },
+    {
+      "id": "PR-17",
+      "title": "Optimize large watchlist rendering in YourShows",
+      "state": "proposed",
+      "group": "PR",
+      "at": "2026-12-03T15:20:08Z",
+      "by": "gemini",
+      "desc": "When a user has 50+ watched shows and expands the YourShows grid, all cards and hover overlays render eagerly. Add incremental pagination/chunked rendering or viewport @defer for off-screen cards to keep DOM size and filter/sort interactions fast."
+    },
+    {
+      "id": "AR-03",
+      "title": "Normalize or slim show_data in Neon and localStorage",
+      "state": "done",
+      "group": "AR",
+      "at": "2026-12-03T15:22:37Z",
+      "by": "gemini",
+      "desc": "Avoid duplicating heavy TMDB fields (cast, all_watch_providers, summary, networks) across every watched_shows and pending_shows row. Either extract a shared shows table keyed by show_id or slim show_data in netlify/functions/shows.js to only fields needed by watchlist views, reducing storage and GET /api/shows payload size.",
+      "notes": [
+        {
+          "at": "2026-12-03T15:27:14Z",
+          "by": "gemini",
+          "text": "Plan: audit TVShow fields used by watchlist, calendar, stats, and sync; slim persisted show_data in netlify/functions/shows.js and localStorage serialization in ShowStateService while keeping TMDB details fetching intact; verify with API and Angular tests."
+        },
+        {
+          "at": "2026-12-03T15:30:16Z",
+          "by": "gemini",
+          "text": "Slimmed persisted show_data in netlify/functions/shows.js (on both POST writes and GET responses) and in ShowStateService/localStorage via slimShowForStorage(), stripping heavy TMDB detail fields (cast, all_watch_providers, watch_providers, summary, networks, videos, recommendations, reviews). StatsWrappedComponent now lazily enriches networks and cast from TmdbService in memory when needed. Verified with pnpm test:api (8/8) and pnpm test (17/17)."
+        }
+      ]
+    },
+    {
+      "id": "PR-18",
+      "title": "Add batch upsert endpoint to /api/shows",
+      "state": "done",
+      "group": "PR",
+      "deps": ["AR-03", "AR-04"],
+      "at": "2026-12-03T15:22:37Z",
+      "by": "gemini",
+      "desc": "Replace sequential one-by-one POST /api/shows calls during first-login migration and bulk show metadata sync with a single batch upsert action in netlify/functions/shows.js and SupabaseService.",
+      "notes": [
+        {
+          "at": "2026-12-03T15:36:42Z",
+          "by": "gemini",
+          "text": "Plan: add action='batchUpsert' to netlify/functions/shows.js using unnest() bulk upserts with validation and deduplication, add SupabaseService.batchUpsertShows, and replace sequential upsert loops in ShowStateService (first-login migration, syncShowMetadata, migrateShowInState)."
+        },
+        {
+          "at": "2026-12-03T15:39:46Z",
+          "by": "gemini",
+          "text": "Added action='batchUpsert' to netlify/functions/shows.js using UNNEST() bulk upserts with full item validation and deduplication, added SupabaseService.batchUpsertShows() with chunking, and updated ShowStateService (first-login migration, syncShowMetadata, migrateShowInState) to send a single batch request instead of sequential POST loops. Updated docs/API_AND_INTEGRATIONS.md. Verified with pnpm test:api (10/10), pnpm test (18/18), and pnpm run build."
+        }
+      ]
+    },
+    {
+      "id": "AR-04",
+      "title": "Standardize timestamps and add updated_at to show tables",
+      "state": "done",
+      "group": "AR",
+      "at": "2026-12-03T15:22:37Z",
+      "by": "gemini",
+      "desc": "Align watched_shows.created_at and pending_shows.added_at to a single consistent timestamp type and add an updated_at column to enable incremental sync and multi-device conflict resolution.",
+      "notes": [
+        {
+          "at": "2026-12-03T15:30:21Z",
+          "by": "gemini",
+          "text": "Plan: standardize watched_shows.created_at and pending_shows.added_at to TIMESTAMPTZ, add updated_at TIMESTAMPTZ to both tables with idempotent schema migration, update GET/POST in netlify/functions/shows.js, and update API/unit tests and docs."
+        },
+        {
+          "at": "2026-12-03T15:32:12Z",
+          "by": "gemini",
+          "text": "Standardized watched_shows.created_at and pending_shows.added_at to TIMESTAMPTZ and added updated_at TIMESTAMPTZ to both tables in netlify/functions/shows.js (with idempotent cold-start ensureSchema migration for existing BIGINT pending_shows.added_at rows). Updated GET/POST /api/shows, WatchedShow/PendingShow models, ShowStateService mutation timestamps, and docs/API_AND_INTEGRATIONS.md. Verified with pnpm test:api (9/9), pnpm test (17/17), and pnpm run build."
         }
       ]
     }

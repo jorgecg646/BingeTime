@@ -11,23 +11,25 @@ describe('ShowStateService', () => {
   let service: ShowStateService;
   let authUser: WritableSignal<{ id: string } | null>;
   let getAllShows: jasmine.Spy;
+  let batchUpsertShows: jasmine.Spy;
 
   beforeEach(() => {
     localStorage.clear();
     authUser = signal<{ id: string } | null>(null);
     getAllShows = jasmine.createSpy('getAllShows');
+    batchUpsertShows = jasmine.createSpy('batchUpsertShows').and.returnValue(Promise.resolve());
   });
 
-  function createService(): void {
+  function createService(tmdbOverrides: Partial<TmdbService> = {}): void {
     TestBed.configureTestingModule({
       providers: [
         ShowStateService,
-        { provide: TmdbService, useValue: { searchShows: () => of([]) } },
+        { provide: TmdbService, useValue: { searchShows: () => of([]), ...tmdbOverrides } },
         {
           provide: AuthService,
           useValue: { isRestoringSession: signal(false), user: authUser }
         },
-        { provide: SupabaseService, useValue: { getAllShows } }
+        { provide: SupabaseService, useValue: { getAllShows, batchUpsertShows } }
       ]
     });
     service = TestBed.inject(ShowStateService);
@@ -145,5 +147,191 @@ describe('ShowStateService', () => {
     TestBed.flushEffects();
     await Promise.resolve();
     expect(getAllShows).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a persisted season with a past air_date as aired even if is_aired was false', () => {
+    const show: TVShow = {
+      id: 42,
+      name: 'MobLand',
+      poster_path: null,
+      first_air_date: '2025-01-01',
+      number_of_seasons: 2,
+      episode_run_time: 45,
+      rating: 8.7,
+      seasons: [
+        { season_number: 1, episode_count: 10, air_date: '2025-01-01', is_aired: true },
+        { season_number: 2, episode_count: 10, air_date: '2026-01-01', is_aired: false }
+      ]
+    };
+    createService();
+
+    expect(service.getMaxAiredSeasons(show)).toBe(2);
+  });
+
+  it('syncs fresh TMDB seasons when opening details so new seasons can be incremented', () => {
+    const staleShow: TVShow = {
+      id: 42,
+      name: 'MobLand',
+      poster_path: null,
+      first_air_date: '2025-01-01',
+      number_of_seasons: 1,
+      episode_run_time: 45,
+      rating: 8.7,
+      status: 'Returning Series',
+      seasons: [
+        { season_number: 1, episode_count: 10, air_date: '2025-01-01', is_aired: true }
+      ]
+    };
+    const freshShow: TVShow = {
+      ...staleShow,
+      number_of_seasons: 3,
+      seasons: [
+        { season_number: 1, episode_count: 10, air_date: '2025-01-01', is_aired: true },
+        { season_number: 2, episode_count: 10, air_date: '2026-01-01', is_aired: true },
+        { season_number: 3, episode_count: 10, air_date: '2027-05-01', is_aired: false }
+      ]
+    };
+    createService({ getShowDetails: () => of(freshShow) });
+    service.addWatchedShow(staleShow, 1);
+
+    service.openDetails(staleShow);
+
+    const updatedItem = service.watchedShows()[0];
+    expect(updatedItem.show.number_of_seasons).toBe(3);
+    expect(service.getMaxAiredSeasons(updatedItem.show)).toBe(2);
+
+    service.changeSeason(updatedItem, 1);
+    expect(service.watchedShows()[0].seasonsWatched).toBe(2);
+    expect(service.watchedShows()[0].episodesWatched).toBe(20);
+  });
+
+  it('refreshes ongoing watched shows metadata and skips ended shows', () => {
+    const ongoingShow: TVShow = {
+      id: 42,
+      name: 'MobLand',
+      poster_path: null,
+      first_air_date: '2025-01-01',
+      number_of_seasons: 1,
+      episode_run_time: 45,
+      rating: 8.7,
+      status: 'Returning Series',
+      seasons: [{ season_number: 1, episode_count: 10, air_date: '2025-01-01', is_aired: true }]
+    };
+    const endedShow: TVShow = {
+      id: 99,
+      name: 'Finished Show',
+      poster_path: null,
+      first_air_date: '2018-01-01',
+      number_of_seasons: 2,
+      episode_run_time: 40,
+      rating: 8.0,
+      status: 'Ended',
+      seasons: [
+        { season_number: 1, episode_count: 8, air_date: '2018-01-01', is_aired: true },
+        { season_number: 2, episode_count: 8, air_date: '2019-01-01', is_aired: true }
+      ]
+    };
+    const freshOngoing: TVShow = {
+      ...ongoingShow,
+      number_of_seasons: 2,
+      seasons: [
+        { season_number: 1, episode_count: 10, air_date: '2025-01-01', is_aired: true },
+        { season_number: 2, episode_count: 8, air_date: '2026-02-01', is_aired: true }
+      ]
+    };
+    const getShowDetails = jasmine.createSpy('getShowDetails').and.returnValue(of(freshOngoing));
+    createService({ getShowDetails });
+    service.addWatchedShow(ongoingShow, 1);
+    service.addWatchedShow(endedShow, 2);
+
+    service.refreshOngoingShowsMetadata();
+
+    expect(getShowDetails).toHaveBeenCalledTimes(1);
+    expect(getShowDetails).toHaveBeenCalledWith(42);
+    const mobland = service.watchedShows().find(w => w.show.id === 42)!;
+    expect(mobland.show.number_of_seasons).toBe(2);
+    expect(service.getMaxAiredSeasons(mobland.show)).toBe(2);
+  });
+
+  it('slims heavy TMDB fields before storing watched and pending shows in localStorage', () => {
+    const heavyShow: TVShow = {
+      id: 77,
+      name: 'Heavy Show',
+      poster_path: '/poster.jpg',
+      first_air_date: '2022-01-01',
+      number_of_seasons: 1,
+      episode_run_time: 50,
+      rating: 8.5,
+      genres: ['Drama'],
+      status: 'Ended',
+      seasons: [{ season_number: 1, episode_count: 10, air_date: '2022-01-01', is_aired: true }],
+      summary: 'Large overview text',
+      cast: [{ id: 1, name: 'Actor', character: 'Lead', profile_path: null }],
+      networks: [{ id: 2, name: 'HBO', logo_path: null }],
+      watch_providers: [{ provider_id: 8, provider_name: 'Netflix', logo_path: '/nf.jpg' }],
+      all_watch_providers: { ES: [{ provider_id: 8, provider_name: 'Netflix', logo_path: '/nf.jpg' }] },
+      recommendations: [],
+      reviews: [],
+      videos: []
+    };
+    createService();
+
+    service.addWatchedShow(heavyShow, 1);
+    service.addToPending(heavyShow);
+
+    const storedWatched = JSON.parse(localStorage.getItem('watchedShows') || '[]')[0];
+    const storedPending = JSON.parse(localStorage.getItem('pendingShows') || '[]')[0];
+
+    for (const stored of [storedWatched.show, storedPending.show]) {
+      expect(stored.name).toBe('Heavy Show');
+      expect(stored.genres).toEqual(['Drama']);
+      expect(stored.summary).toBeUndefined();
+      expect(stored.cast).toBeUndefined();
+      expect(stored.networks).toBeUndefined();
+      expect(stored.watch_providers).toBeUndefined();
+      expect(stored.all_watch_providers).toBeUndefined();
+      expect(stored.recommendations).toBeUndefined();
+      expect(stored.reviews).toBeUndefined();
+      expect(stored.videos).toBeUndefined();
+    }
+  });
+
+  it('migrates local watched and pending shows on first login using a single batchUpsertShows call', async () => {
+    const show: TVShow = {
+      id: 10,
+      name: 'Example',
+      poster_path: null,
+      first_air_date: '2020-01-01',
+      number_of_seasons: 1,
+      episode_run_time: 30,
+      rating: 8,
+      seasons: [{ season_number: 1, episode_count: 8 }]
+    };
+    const localWatched = [{
+      instanceId: '10_1700000000000_abc',
+      show,
+      seasonsWatched: 1,
+      totalMinutes: 240,
+      episodesWatched: 8,
+      userRating: 0,
+      addedAt: 1700000000000
+    }];
+    const localPending = [{
+      id: '11_p_1',
+      show: { ...show, id: 11, name: 'Pending' },
+      addedAt: 1700000001000
+    }];
+    localStorage.setItem('watchedShows', JSON.stringify(localWatched));
+    localStorage.setItem('pendingShows', JSON.stringify(localPending));
+    getAllShows.and.returnValue(Promise.resolve({ watched: [], pending: [] }));
+
+    createService();
+    authUser.set({ id: 'user-1' });
+    TestBed.flushEffects();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(batchUpsertShows).toHaveBeenCalledTimes(1);
+    expect(batchUpsertShows).toHaveBeenCalledWith('user-1', localWatched, localPending);
   });
 });

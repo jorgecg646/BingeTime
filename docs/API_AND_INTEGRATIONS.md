@@ -87,9 +87,10 @@ CREATE TABLE IF NOT EXISTS watched_shows (
   total_minutes INTEGER NOT NULL DEFAULT 0,
   episodes_watched INTEGER NOT NULL DEFAULT 0,
   user_rating INTEGER NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, instance_id)
-);
+);lta 
 
 -- Pending / Watch Later shows table
 CREATE TABLE IF NOT EXISTS pending_shows (
@@ -97,7 +98,8 @@ CREATE TABLE IF NOT EXISTS pending_shows (
   pending_id VARCHAR(128) NOT NULL,
   show_id INTEGER NOT NULL,
   show_data JSONB NOT NULL,
-  added_at BIGINT NOT NULL,
+  added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, pending_id)
 );
 ```
@@ -147,7 +149,17 @@ CREATE TABLE IF NOT EXISTS pending_shows (
   ```
 - Uses PostgreSQL `ON CONFLICT (...) DO UPDATE` for idempotent upserts.
 
-#### 3. Delete Show: `POST /api/shows` (or `DELETE`)
+#### 3. Batch Upsert Shows: `POST /api/shows`
+- Bulk upserts `watched` and/or `pending` arrays in a single request (used for first-login migration and bulk metadata sync):
+  ```json
+  {
+    "action": "batchUpsert",
+    "watched": [ /* WatchedShow[] */ ],
+    "pending": [ /* PendingShow[] */ ]
+  }
+  ```
+
+#### 4. Delete Show: `POST /api/shows` (or `DELETE`)
 - Supports delete via `POST` with `action: 'delete'` to bypass strict firewalls/proxies that block request bodies on HTTP `DELETE`:
   ```json
   {
@@ -165,7 +177,7 @@ CREATE TABLE IF NOT EXISTS pending_shows (
 
 ### 2.5 Request Safeguards
 - `POST` and `DELETE` request bodies are limited to 256 KiB. Invalid JSON, unsupported actions, invalid identifiers, and out-of-range season/episode counts return `400` before database access.
-- Watched ratings are clamped to `0–10`. Stored show metadata is restricted to known display and season fields; arbitrary nested TMDB response data is discarded.
+- Watched ratings are clamped to `0–10`. Stored show metadata is slimmed to watchlist display and season fields (`id`, `name`, `original_name`, `localized_name`, `poster_path`, `backdrop_path`, `first_air_date`, `number_of_seasons`, `episode_run_time`, `rating`, `seasons`, `genres`, `status`, `popularity`, `rank`); heavy detail fields (`cast`, `all_watch_providers`, `watch_providers`, `summary`, `networks`) and arbitrary nested TMDB response data are discarded.
 - CORS allows the configured Netlify `URL`, `https://bingetimes.netlify.app`, and the local dev origins `http://localhost:3000` and `http://127.0.0.1:3000`. Unapproved preflight requests receive `403`.
 - Authenticated requests are limited to 300 per user per rolling minute per warm function instance. Excess requests receive `429 Too Many Requests` with `Retry-After`. Netlify function instances do not share memory, so a shared rate-limit store is needed for globally coordinated limits across concurrent instances.
 - Unexpected server errors return a generic `500` message; technical details are logged server-side only.

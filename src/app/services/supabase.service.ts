@@ -124,6 +124,46 @@ export class SupabaseService {
   }
 
   /**
+   * Batch upserts watched and pending show records in a single API call per chunk.
+   * @param userId - ID of the authenticated user
+   * @param watched - WatchedShow items to upsert
+   * @param pending - PendingShow items to upsert
+   */
+  async batchUpsertShows(
+    userId: string,
+    watched: WatchedShow[] = [],
+    pending: PendingShow[] = []
+  ): Promise<void> {
+    if (watched.length === 0 && pending.length === 0) return;
+
+    const CHUNK_SIZE = 100;
+    try {
+      const headers = await this.getHeaders();
+      let wIdx = 0;
+      let pIdx = 0;
+
+      while (wIdx < watched.length || pIdx < pending.length) {
+        const watchedChunk = watched.slice(wIdx, wIdx + CHUNK_SIZE);
+        wIdx += watchedChunk.length;
+        const remaining = CHUNK_SIZE - watchedChunk.length;
+        const pendingChunk = remaining > 0 ? pending.slice(pIdx, pIdx + remaining) : [];
+        pIdx += pendingChunk.length;
+
+        await firstValueFrom(
+          this.http.post<any>(
+            this.apiUrl,
+            { action: 'batchUpsert', watched: watchedChunk, pending: pendingChunk },
+            { headers }
+          )
+        );
+      }
+    } catch (error) {
+      this.logFailure('batch saving shows', error);
+      throw error;
+    }
+  }
+
+  /**
    * Deletes all records for a user from Supabase tables (Reset All).
    * @param userId - ID of the authenticated user
    */

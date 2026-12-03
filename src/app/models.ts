@@ -44,6 +44,44 @@ export function formatGenresLabel(genres: string[]): string {
   return `${genres.length} Selected`;
 }
 
+/**
+ * Strips heavy TMDB detail fields (cast, watch providers, summary, networks,
+ * trailers, recommendations, reviews) from a TVShow before persisting to
+ * localStorage or syncing to Neon, keeping only fields needed by watchlist views.
+ */
+export function slimShowForStorage(show: TVShow): TVShow {
+  const slim: TVShow = {
+    id: show.id,
+    name: show.name,
+    poster_path: show.poster_path ?? null,
+    first_air_date: show.first_air_date ?? '',
+    number_of_seasons: show.number_of_seasons ?? 0,
+    episode_run_time: show.episode_run_time ?? 45,
+    rating: show.rating ?? null,
+    seasons: Array.isArray(show.seasons)
+      ? show.seasons.map(s => {
+          const clean: Season = {
+            season_number: s.season_number,
+            episode_count: s.episode_count
+          };
+          if (s.air_date !== undefined) clean.air_date = s.air_date;
+          if (s.is_aired !== undefined) clean.is_aired = s.is_aired;
+          return clean;
+        })
+      : []
+  };
+
+  if (show.original_name !== undefined) slim.original_name = show.original_name;
+  if (show.localized_name !== undefined) slim.localized_name = show.localized_name;
+  if (show.popularity !== undefined) slim.popularity = show.popularity;
+  if (show.backdrop_path !== undefined) slim.backdrop_path = show.backdrop_path;
+  if (show.genres !== undefined) slim.genres = show.genres;
+  if (show.status !== undefined) slim.status = show.status;
+  if (show.rank !== undefined) slim.rank = show.rank;
+
+  return slim;
+}
+
 /** Represents a TV show with its metadata and season information. */
 export interface TVShow {
   /** Unique identifier from TMDB. */
@@ -158,6 +196,8 @@ export interface WatchedShow {
   userRating: number;
   /** Timestamp (ms) when the show was added to the watchlist. */
   addedAt?: number;
+  /** Timestamp (ms) when this record was last modified. */
+  updatedAt?: number;
 }
 
 /** Represents a show saved to the user's "to watch" pending list. */
@@ -168,6 +208,8 @@ export interface PendingShow {
   show: TVShow;
   /** Timestamp (ms) when the show was added to pending. */
   addedAt: number;
+  /** Timestamp (ms) when this record was last modified. */
+  updatedAt?: number;
 }
 
 /** Alert data when a show in the user's watchlist has recent or upcoming episodes. */

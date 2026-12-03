@@ -133,6 +133,8 @@ export class AppComponent implements OnInit, OnDestroy {
 
     // Check for new episodes in the last 2 weeks (once per day)
     this.state.checkForNewEpisodes();
+    // Refresh metadata for ongoing shows so newly aired seasons can be incremented
+    this.state.refreshOngoingShowsMetadata();
   }
 
   /** Cleans up the background slideshow interval on component destruction. */
